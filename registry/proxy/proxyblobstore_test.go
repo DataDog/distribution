@@ -873,3 +873,200 @@ func TestProxyStoreServeUsesWrite(t *testing.T) {
 		t.Errorf("body length = %d, want 10", w.Body.Len())
 	}
 }
+
+func TestProxyStoreServeRangeMiss(t *testing.T) {
+	te := makeTestEnv(t, "foo/bar")
+	te.store.rangePassthrough = true
+
+	blob := []byte("abcdefghijklmnopqrstuvwxyz0123456789")
+	desc, err := te.store.remoteStore.Put(te.ctx, "application/octet-stream", blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w := httptest.NewRecorder()
+	r, err := http.NewRequest(http.MethodGet, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Header.Set("Range", "bytes=10-19")
+
+	if err := te.store.ServeBlob(te.ctx, w, r, desc.Digest); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := w.Result()
+	bodyBytes, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if resp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("unexpected status: %d", resp.StatusCode)
+	}
+	if got, want := resp.Header.Get("Content-Range"), "bytes 10-19/36"; got != want {
+		t.Fatalf("unexpected Content-Range: %q, want %q", got, want)
+	}
+	if got, want := resp.Header.Get("Content-Length"), "10"; got != want {
+		t.Fatalf("unexpected Content-Length: %q, want %q", got, want)
+	}
+	if got, want := string(bodyBytes), string(blob[10:20]); got != want {
+		t.Fatalf("unexpected body: %q, want %q", got, want)
+	}
+
+	waitForCache(t, &te.store, desc.Digest)
+	cached, err := te.store.localStore.Get(te.ctx, desc.Digest)
+	if err != nil {
+		t.Fatalf("expected blob to be cached after range miss: %v", err)
+	}
+	if got, want := string(cached), string(blob); got != want {
+		t.Fatalf("unexpected cached blob: %q, want %q", got, want)
+	}
+
+	w = httptest.NewRecorder()
+	r, err = http.NewRequest(http.MethodGet, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Header.Set("Range", "bytes=-4")
+
+	if err := te.store.ServeBlob(te.ctx, w, r, desc.Digest); err != nil {
+		t.Fatal(err)
+	}
+
+	resp = w.Result()
+	bodyBytes, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if resp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("unexpected cached range status: %d", resp.StatusCode)
+	}
+	if got, want := resp.Header.Get("Content-Range"), "bytes 32-35/36"; got != want {
+		t.Fatalf("unexpected cached Content-Range: %q, want %q", got, want)
+	}
+	if got, want := string(bodyBytes), "6789"; got != want {
+		t.Fatalf("unexpected cached range body: %q, want %q", got, want)
+	}
+}
+
+func TestProxyStoreServeRangeMissUnsatisfiable(t *testing.T) {
+	te := makeTestEnv(t, "foo/bar")
+	te.store.rangePassthrough = true
+
+	blob := []byte("abcdef")
+	desc, err := te.store.remoteStore.Put(te.ctx, "application/octet-stream", blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w := httptest.NewRecorder()
+	r, err := http.NewRequest(http.MethodGet, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Header.Set("Range", "bytes=99-100")
+
+	if err := te.store.ServeBlob(te.ctx, w, r, desc.Digest); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := w.Result()
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+		t.Fatalf("unexpected status: %d", resp.StatusCode)
+	}
+	if got, want := resp.Header.Get("Content-Range"), "bytes */6"; got != want {
+		t.Fatalf("unexpected Content-Range: %q, want %q", got, want)
+	}
+}
+
+func waitForCache(t *testing.T, pbs *proxyBlobStore, dgst digest.Digest) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		_, err := pbs.localStore.Stat(context.Background(), dgst)
+		pending := false
+		pbs.downloads.Range(func(any, any) bool {
+			pending = true
+			return false
+		})
+		if err == nil && !pending {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("blob %s not cached: %v, download pending: %v", dgst, err, pending)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+type gatedBlobStore struct {
+	distribution.BlobStore
+	release chan struct{}
+}
+
+func (s gatedBlobStore) Open(ctx context.Context, dgst digest.Digest) (io.ReadSeekCloser, error) {
+	rsc, err := s.BlobStore.Open(ctx, dgst)
+	if err != nil {
+		return nil, err
+	}
+	return &gatedReader{ReadSeekCloser: rsc, release: s.release}, nil
+}
+
+type gatedReader struct {
+	io.ReadSeekCloser
+	release chan struct{}
+	seeked  bool
+}
+
+func (r *gatedReader) Seek(offset int64, whence int) (int64, error) {
+	r.seeked = true
+	return r.ReadSeekCloser.Seek(offset, whence)
+}
+
+func (r *gatedReader) Read(p []byte) (int, error) {
+	if !r.seeked {
+		<-r.release
+	}
+	return r.ReadSeekCloser.Read(p)
+}
+
+func TestProxyStoreServeRangeMissDoesNotWaitForFill(t *testing.T) {
+	te := makeTestEnv(t, "foo/bar")
+	te.store.rangePassthrough = true
+	blob := []byte("abcdefghijklmnopqrstuvwxyz0123456789")
+	desc, err := te.store.remoteStore.Put(te.ctx, "application/octet-stream", blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	te.store.remoteStore = gatedBlobStore{BlobStore: te.store.remoteStore, release: release}
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("Range", "bytes=2-5")
+	done := make(chan error, 1)
+	go func() { done <- te.store.ServeBlob(te.ctx, w, r, desc.Digest) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("ranged miss waited for the cache fill")
+	}
+	if w.Code != http.StatusPartialContent || w.Body.String() != "cdef" {
+		t.Fatalf("response %d %q", w.Code, w.Body.String())
+	}
+	if _, err := te.store.localStore.Stat(te.ctx, desc.Digest); err == nil {
+		t.Fatal("blob cached before the fill was released")
+	}
+
+	close(release)
+	waitForCache(t, &te.store, desc.Digest)
+}

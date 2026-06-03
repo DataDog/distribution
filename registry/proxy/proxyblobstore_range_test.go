@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,7 +46,19 @@ func TestProxyRangePassthrough(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			var ranges []string
+			var (
+				rangesMu sync.Mutex
+				ranges   []string
+			)
+			originRanges := func() []string {
+				rangesMu.Lock()
+				defer rangesMu.Unlock()
+				return slices.Clone(ranges)
+			}
+			fillStarted, releaseFill := make(chan struct{}), make(chan struct{})
+			var startOnce, releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseFill) }) }
+			defer release()
 			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/v2/" {
 					w.Header().Set("WWW-Authenticate", `Basic realm="test"`)
@@ -63,7 +77,13 @@ func TestProxyRangePassthrough(t *testing.T) {
 					return
 				}
 				w.Header().Set("Content-Type", "application/octet-stream")
+				rangesMu.Lock()
 				ranges = append(ranges, r.Header.Get("Range"))
+				rangesMu.Unlock()
+				if tc.enabled && r.Header.Get("Range") == "" {
+					startOnce.Do(func() { close(fillStarted) })
+					<-releaseFill
+				}
 				switch tag := r.Header.Get("If-Range"); tag {
 				case `"chunked"`, `"oversize"`:
 					w.(http.Flusher).Flush() // No Content-Length. Use the earlier HEAD size.
@@ -129,12 +149,17 @@ proxy:
 			}
 			before := proxyMetrics.blobMetrics
 			w := serve("bytes=2-5", "")
-			wantStatus, wantBody, wantRange := http.StatusOK, string(data), ""
+			wantStatus, wantBody, wantRanges := http.StatusOK, string(data), []string{""}
 			if tc.enabled {
-				wantStatus, wantBody, wantRange = http.StatusPartialContent, "2345", "bytes=2-5"
+				wantStatus, wantBody, wantRanges = http.StatusPartialContent, "2345", []string{"", "bytes=2-5"}
+				select {
+				case <-fillStarted:
+				case <-time.After(10 * time.Second):
+					t.Fatal("range did not start a background fill")
+				}
 			}
-			if w.Code != wantStatus || w.Body.String() != wantBody || len(ranges) != 1 || ranges[0] != wantRange {
-				t.Fatalf("response %d %q, origin ranges %v", w.Code, w.Body.String(), ranges)
+			if w.Code != wantStatus || w.Body.String() != wantBody || !slices.Equal(slices.Sorted(slices.Values(originRanges())), wantRanges) {
+				t.Fatalf("response %d %q, origin ranges %v", w.Code, w.Body.String(), originRanges())
 			}
 			if listener.pulls != 1 || listener.size != int64(len(data)) {
 				t.Fatalf("pull descriptor: %+v", listener)
@@ -143,8 +168,8 @@ proxy:
 				if w.Header().Get("Content-Range") != "bytes 2-5/16" || w.Header().Get("Content-Length") != "4" {
 					t.Fatal(w.Header())
 				}
-				if _, err := stats.Stat(ctx, dgst); err != distribution.ErrBlobUnknown || stats.stats["create"] != 0 {
-					t.Fatalf("range populated cache: %v %v", err, stats.stats)
+				if _, err := stats.Stat(ctx, dgst); err != distribution.ErrBlobUnknown || stats.stats["create"] != 1 {
+					t.Fatalf("range populated cache before the fill: %v %v", err, stats.stats)
 				}
 				after := proxyMetrics.blobMetrics
 				if after.BytesPulled-before.BytesPulled != 4 || after.BytesPushed-before.BytesPushed != 4 {
@@ -171,10 +196,12 @@ proxy:
 				}
 				for _, tag := range []string{`"stale"`, `"chunked"`} {
 					w = serve("bytes=2-5", tag)
-					if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), data) || stats.stats["create"] != 0 {
+					if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), data) || stats.stats["create"] != 1 {
 						t.Fatalf("origin 200 fallback for %s was changed or cached", tag)
 					}
 				}
+				release()
+				waitForCache(t, pbs, dgst)
 				w = serve("", "")
 				if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), data) {
 					t.Fatal("ordinary GET changed")
@@ -186,10 +213,10 @@ proxy:
 			if _, err := stats.Stat(ctx, dgst); err != nil {
 				t.Fatal(err)
 			}
-			originGets := len(ranges)
+			originGets := len(originRanges())
 			w = serve("bytes=6-9", "")
-			if w.Code != http.StatusPartialContent || w.Body.String() != "6789" || len(ranges) != originGets {
-				t.Fatalf("warm range: %d %q, origin ranges %v", w.Code, w.Body.String(), ranges)
+			if w.Code != http.StatusPartialContent || w.Body.String() != "6789" || len(originRanges()) != originGets {
+				t.Fatalf("warm range: %d %q, origin ranges %v", w.Code, w.Body.String(), originRanges())
 			}
 		})
 	}
