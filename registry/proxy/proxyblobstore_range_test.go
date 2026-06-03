@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,7 +46,10 @@ func TestProxyRangePassthrough(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			var ranges []string
+			var (
+				rangesMu sync.Mutex
+				ranges   []string
+			)
 			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/v2/" {
 					w.Header().Set("WWW-Authenticate", `Basic realm="test"`)
@@ -62,7 +67,9 @@ func TestProxyRangePassthrough(t *testing.T) {
 					w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 					return
 				}
+				rangesMu.Lock()
 				ranges = append(ranges, r.Header.Get("Range"))
+				rangesMu.Unlock()
 				http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
 			}))
 			defer origin.Close()
@@ -115,11 +122,11 @@ proxy:
 			}
 			before := proxyMetrics.blobMetrics
 			w := serve("bytes=2-5", "")
-			wantStatus, wantBody, wantRange := http.StatusOK, string(data), ""
+			wantRanges := []string{"", "", "bytes=2-"}
 			if tc.enabled {
-				wantStatus, wantBody, wantRange = http.StatusPartialContent, "2345", "bytes=2-5"
+				wantRanges = []string{"bytes=2-5"}
 			}
-			if w.Code != wantStatus || w.Body.String() != wantBody || len(ranges) != 1 || ranges[0] != wantRange {
+			if w.Code != http.StatusPartialContent || w.Body.String() != "2345" || !slices.Equal(slices.Sorted(slices.Values(ranges)), wantRanges) {
 				t.Fatalf("response %d %q, origin ranges %v", w.Code, w.Body.String(), ranges)
 			}
 			if listener.pulls != 1 || listener.size != int64(len(data)) {
