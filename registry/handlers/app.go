@@ -323,7 +323,15 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 				}
 			}
 
-			cacheProvider := memorycache.NewInMemoryBlobDescriptorCacheProvider(blobDescriptorSize)
+			opts := []memorycache.Option{}
+			if configuredTTL, ok := cc["blobdescriptorttl"]; ok {
+				ttl, err := time.ParseDuration(fmt.Sprint(configuredTTL))
+				if err != nil {
+					panic(fmt.Sprintf("invalid blobdescriptorttl value %s: %s", configuredTTL, err))
+				}
+				opts = append(opts, memorycache.WithTTL(ttl))
+			}
+			cacheProvider := memorycache.NewInMemoryBlobDescriptorCacheProvider(blobDescriptorSize, opts...)
 			options = append(options, storage.BlobDescriptorCacheProvider(cacheProvider))
 			dcontext.GetLogger(app).Infof("using inmemory blob descriptor cache")
 		default:
