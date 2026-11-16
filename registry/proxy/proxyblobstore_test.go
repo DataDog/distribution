@@ -512,6 +512,7 @@ func TestProxyStoreColdHead(t *testing.T) {
 	if w.Header().Get("Content-Length") != "64" || w.Header().Get("Docker-Content-Digest") != dgst.String() || w.Body.Len() != 0 {
 		t.Fatalf("HEAD returned %d bytes and headers %v", w.Body.Len(), w.Header())
 	}
+	waitForCache(t, &te.store, dgst)
 	if _, err := te.store.localStore.Stat(te.ctx, dgst); err != nil || (*te.LocalStats())["open"] != 0 {
 		t.Fatalf("expected a cached blob without readback: %v, stats %v", err, *te.LocalStats())
 	}
@@ -621,6 +622,50 @@ func TestProxyStoreWaitForVerification(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProxyStoreServeHeadDoesNotWaitForFill(t *testing.T) {
+	te := makeTestEnv(t, "foo/bar")
+	populate(t, te, 1, 10, 1)
+	remoteBlob := te.inRemote[0]
+	release := make(chan struct{})
+	te.store.remoteStore = gatedBlobStore{BlobStore: te.store.remoteStore, release: release}
+
+	w := httptest.NewRecorder()
+	done := make(chan error, 1)
+	go func() {
+		done <- te.store.ServeBlob(te.ctx, w, httptest.NewRequest(http.MethodHead, "/", nil), remoteBlob.Digest)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("HEAD waited for the cache fill")
+	}
+
+	resp := w.Result()
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected status code: %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Length"); got != strconv.FormatInt(remoteBlob.Size, 10) {
+		t.Errorf("unexpected Content-Length: %q", got)
+	}
+	if got := resp.Header.Get("Docker-Content-Digest"); got != remoteBlob.Digest.String() {
+		t.Errorf("unexpected Docker-Content-Digest: %q", got)
+	}
+	if w.Body.Len() != 0 {
+		t.Errorf("HEAD response contained %d body bytes", w.Body.Len())
+	}
+	if _, err := te.store.localStore.Stat(te.ctx, remoteBlob.Digest); err == nil {
+		t.Fatal("blob cached before the fill was released")
+	}
+
+	close(release)
+	waitForCache(t, &te.store, remoteBlob.Digest)
 }
 
 func TestProxyStoreServeHighConcurrency(t *testing.T) {

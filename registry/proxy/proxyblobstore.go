@@ -93,14 +93,14 @@ func (pbs *proxyBlobStore) serveBlobRange(ctx context.Context, w http.ResponseWr
 func (pbs *proxyBlobStore) fillInBackground(ctx context.Context, dgst digest.Digest) {
 	ref, err := reference.WithDigest(pbs.repositoryName, dgst)
 	if err != nil {
-		dcontext.GetLogger(ctx).WithError(err).Warn("Error caching blob after a ranged request")
+		dcontext.GetLogger(ctx).WithError(err).Warn("Error caching blob in the background")
 		return
 	}
 	ctx = context.WithoutCancel(ctx)
 	// Don't make the client wait for the fill: net/http holds the end of the response until the handler returns.
 	go func() {
 		if _, _, err := pbs.ensureCached(ctx, ref); err != nil {
-			dcontext.GetLogger(ctx).WithError(err).Warn("Error caching blob after a ranged request")
+			dcontext.GetLogger(ctx).WithError(err).Warn("Error caching blob in the background")
 		}
 	}()
 }
@@ -113,6 +113,18 @@ func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter,
 
 	if err := pbs.authChallenger.tryEstablishChallenges(ctx); err != nil {
 		return err
+	}
+
+	if r.Method == http.MethodHead {
+		desc, err := pbs.remoteStore.Stat(ctx, dgst)
+		if err != nil {
+			return err
+		}
+
+		setResponseHeaders(w.Header(), desc, desc.Digest)
+		w.WriteHeader(http.StatusOK)
+		pbs.fillInBackground(ctx, dgst)
+		return nil
 	}
 
 	if served, err := pbs.serveBlobRange(ctx, w, r, dgst); served || err != nil {
