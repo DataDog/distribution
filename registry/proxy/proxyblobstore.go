@@ -159,6 +159,17 @@ func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter,
 		return err
 	}
 
+	if r.Method == http.MethodHead {
+		desc, err := pbs.remoteStore.Stat(ctx, dgst)
+		if err != nil {
+			return err
+		}
+
+		setResponseHeaders(w.Header(), desc, desc.Digest)
+		w.WriteHeader(http.StatusOK)
+		return nil
+	}
+
 	if served, err := pbs.serveBlobRange(ctx, w, r, dgst); served || err != nil {
 		return err
 	}
