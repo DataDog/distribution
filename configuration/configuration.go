@@ -735,6 +735,9 @@ type Proxy struct {
 	// that cache writes don't hang indefinitely if the storage backend is slow.
 	// If not set, defaults to 5 minutes.
 	CacheWriteTimeout *time.Duration `yaml:"cachewritetimeout,omitempty"`
+
+	// SharedFetch configures how concurrent requests share one fetch of a blob.
+	SharedFetch SharedFetch `yaml:"sharedfetch,omitempty"`
 }
 
 // ExecConfig defines the configuration for executing a command as a credential helper.
@@ -749,6 +752,24 @@ type ExecConfig struct {
 	// Lifetime is how long to cache credentials for each origin.
 	// Zero runs the helper on every lookup. If omitted, successful lookups never expire.
 	Lifetime *time.Duration `yaml:"lifetime,omitempty"`
+}
+
+// SharedFetch makes concurrent requests for a blob that is not cached share
+// one fetch from the remote registry. The fetch writes a local spool that the
+// requests read before the cache commit.
+type SharedFetch struct {
+	// Enabled turns on shared fetches. If false, the other options are ignored.
+	Enabled bool `yaml:"enabled,omitempty"`
+
+	// SpoolDirectory holds the spools. If not set, defaults to the OS
+	// temporary directory.
+	SpoolDirectory string `yaml:"spooldirectory,omitempty"`
+
+	// SpoolMaxSize is the maximum number of bytes in SpoolDirectory. A blob
+	// that does not fit is still cached, but each request for it reads from
+	// the remote registry until it is cached. If not set or zero, there is no
+	// limit.
+	SpoolMaxSize int64 `yaml:"spoolmaxsize,omitempty"`
 }
 
 // Validation configures validation options for the registry.

@@ -28,6 +28,7 @@ type proxyBlobStore struct {
 	rangePassthrough  bool
 	repositoryName    reference.Named
 	authChallenger    authChallenger
+	fills             *fillRegistry // set when concurrent requests share one fetch per blob
 }
 
 var _ distribution.BlobStore = &proxyBlobStore{}
@@ -168,6 +169,10 @@ func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter,
 		setResponseHeaders(w.Header(), desc, desc.Digest)
 		w.WriteHeader(http.StatusOK)
 		return nil
+	}
+
+	if pbs.fills != nil {
+		return pbs.serveSharedFetch(ctx, w, r, dgst)
 	}
 
 	if served, err := pbs.serveBlobRange(ctx, w, r, dgst); served || err != nil {
