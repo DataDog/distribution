@@ -708,6 +708,9 @@ type Proxy struct {
 	// RemoteURL is the URL of the remote registry
 	RemoteURL string `yaml:"remoteurl"`
 
+	// RemotePrefix is prepended to repository names on the remote registry only.
+	RemotePrefix string `yaml:"remoteprefix,omitempty"`
+
 	// TrustedRealms are additional HTTPS origins trusted to issue upstream Bearer tokens.
 	TrustedRealms []string `yaml:"trustedrealms,omitempty"`
 

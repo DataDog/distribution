@@ -33,6 +33,7 @@ type proxyingRegistry struct {
 	cacheWriteTimeout time.Duration
 	rangePassthrough  bool
 	remoteURL         url.URL
+	remotePrefix      string
 	upstream          *upstreamTransport
 	authChallenger    authChallenger
 	basicAuth         auth.CredentialStore
@@ -53,6 +54,11 @@ func newRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 	remoteURL, err := url.Parse(config.RemoteURL)
 	if err != nil {
 		return nil, err
+	}
+	if config.RemotePrefix != "" {
+		if _, err := reference.WithName(config.RemotePrefix); err != nil {
+			return nil, fmt.Errorf("invalid proxy remoteprefix %q: %w", config.RemotePrefix, err)
+		}
 	}
 
 	challenger := &remoteAuthChallenger{
@@ -163,6 +169,7 @@ func newRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 		cacheWriteTimeout: cacheWriteTimeout,
 		rangePassthrough:  config.RangePassthrough,
 		remoteURL:         *remoteURL,
+		remotePrefix:      config.RemotePrefix,
 		upstream:          newUpstreamTransport(remoteURL, tr),
 		authChallenger:    challenger,
 		basicAuth:         basicAuth,
@@ -197,7 +204,11 @@ func (pr *proxyingRegistry) upstreamAuthorizer(ctx context.Context, repository s
 }
 
 func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named) (distribution.Repository, error) {
-	tr := transport.NewTransport(pr.upstream, pr.upstreamAuthorizer(ctx, name.Name(), pr.transport))
+	remoteName, err := pr.remoteName(name)
+	if err != nil {
+		return nil, err
+	}
+	tr := transport.NewTransport(pr.upstream, pr.upstreamAuthorizer(ctx, remoteName.Name(), pr.transport))
 	localRepo, err := pr.embedded.Repository(ctx, name)
 	if err != nil {
 		return nil, err
@@ -207,7 +218,7 @@ func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named
 		return nil, err
 	}
 
-	remoteRepo, err := client.NewRepository(name, pr.remoteURL.String(), tr)
+	remoteRepo, err := client.NewRepository(remoteName, pr.remoteURL.String(), tr)
 	if err != nil {
 		return nil, err
 	}
@@ -245,6 +256,13 @@ func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named
 			authChallenger: pr.authChallenger,
 		},
 	}, nil
+}
+
+func (pr *proxyingRegistry) remoteName(name reference.Named) (reference.Named, error) {
+	if pr.remotePrefix == "" {
+		return name, nil
+	}
+	return reference.WithName(pr.remotePrefix + "/" + name.Name())
 }
 
 func (pr *proxyingRegistry) Blobs() distribution.BlobEnumerator {
