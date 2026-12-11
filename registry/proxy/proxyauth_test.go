@@ -258,21 +258,27 @@ func TestProxyTrustedRealmPull(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name        string
-		listed      bool
-		credentials userpass
-		helper      string
+		name         string
+		listed       bool
+		credentials  userpass
+		helper       string
+		remotePrefix string
 	}{
 		{name: "default", credentials: userpass{"user", "pass"}},
 		{name: "configured", listed: true, credentials: userpass{"user", "pass"}},
 		{name: "anonymous", listed: true},
 		{name: "credential helper", listed: true, helper: testBinary},
+		{name: "remote prefix", listed: true, remotePrefix: "project/repo"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			remoteRepo := "team/image"
+			if tc.remotePrefix != "" {
+				remoteRepo = tc.remotePrefix + "/team/image"
+			}
 			var tokenRequests atomic.Int32
 			issuer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				tokenRequests.Add(1)
-				if r.URL.Path != "/token" || r.URL.Query().Get("service") != "registry" || r.URL.Query().Get("scope") != "repository:team/image:pull" {
+				if r.URL.Path != "/token" || r.URL.Query().Get("service") != "registry" || r.URL.Query().Get("scope") != "repository:"+remoteRepo+":pull" {
 					t.Error("incorrect token endpoint or scope")
 				}
 				user, pass, ok := r.BasicAuth()
@@ -291,7 +297,7 @@ func TestProxyTrustedRealmPull(t *testing.T) {
 				case "/v2/":
 					w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="%s/token",service="registry"`, issuer.URL))
 					w.WriteHeader(http.StatusUnauthorized)
-				case "/v2/team/image/manifests/" + dgst.String():
+				case "/v2/" + remoteRepo + "/manifests/" + dgst.String():
 					if r.Header.Get("Authorization") != "Bearer pull-token" {
 						w.WriteHeader(http.StatusUnauthorized)
 						return
@@ -305,10 +311,11 @@ func TestProxyTrustedRealmPull(t *testing.T) {
 			t.Cleanup(upstream.Close)
 
 			cfg := configuration.Proxy{
-				RemoteURL: upstream.URL,
-				Username:  tc.credentials.username,
-				Password:  tc.credentials.password,
-				TTL:       new(time.Duration),
+				RemoteURL:    upstream.URL,
+				RemotePrefix: tc.remotePrefix,
+				Username:     tc.credentials.username,
+				Password:     tc.credentials.password,
+				TTL:          new(time.Duration),
 			}
 			if tc.listed {
 				cfg.TrustedRealms = []string{issuer.URL}
@@ -353,6 +360,16 @@ func TestProxyTrustedRealmPull(t *testing.T) {
 				t.Fatalf("unexpected manifest payload %q, error %v", payload, err)
 			}
 		})
+	}
+}
+
+func TestRejectInvalidRemotePrefix(t *testing.T) {
+	for _, prefix := range []string{"/project", "project/", "Project", "project//repo"} {
+		cfg := configuration.Proxy{RemoteURL: "https://registry.example", RemotePrefix: prefix}
+		_, err := newRegistryPullThroughCache(t.Context(), nil, nil, cfg, http.DefaultTransport)
+		if err == nil || !strings.Contains(err.Error(), "invalid proxy remoteprefix") {
+			t.Errorf("remoteprefix %q: expected configuration error, got %v", prefix, err)
+		}
 	}
 }
 
