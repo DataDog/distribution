@@ -1338,6 +1338,7 @@ to the numeric destination IP and port, including port 80 for plain HTTP.
 | Parameter | Required | Description                                           |
 |-----------|----------|-------------------------------------------------------|
 | `remoteurl`| yes     | The URL of the upstream registry.                     |
+| `remoteprefix` | no  | Repository path prepended to every repository name on the upstream. For example, with `remoteprefix: project/repo`, a pull of `image` fetches `project/repo/image` from the upstream. The local repository name is unchanged. |
 | `trustedrealms` | no | Additional HTTPS origins trusted to issue Bearer tokens for this upstream. Defaults to an empty list. |
 | `ttl`      | no      | Expire proxy cache configured in "storage" after this time. Cache 168h(7 days) by default, set to 0 to disable cache expiration, The suffix is one of `ns`, `us`, `ms`, `s`, `m`, or `h`. If you specify a value but omit the suffix, the value is interpreted as a number of nanoseconds. |
 | `rangepassthrough` | no | Forward cache-miss blob GET requests with a non-empty Range header to the upstream without caching the response. Defaults to `false`. |
