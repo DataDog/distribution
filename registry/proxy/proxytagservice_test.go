@@ -2,17 +2,21 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"sort"
 	"sync"
 	"testing"
 
 	"github.com/distribution/distribution/v3"
+	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 type mockTagStore struct {
-	mapping map[string]v1.Descriptor
+	mapping  map[string]v1.Descriptor
+	tagCalls int
+	tagErr   error
 	sync.Mutex
 	distribution.TagService
 }
@@ -31,6 +35,10 @@ func (m *mockTagStore) Tag(ctx context.Context, tag string, desc v1.Descriptor) 
 	m.Lock()
 	defer m.Unlock()
 
+	m.tagCalls++
+	if m.tagErr != nil {
+		return m.tagErr
+	}
 	m.mapping[tag] = desc
 	return nil
 }
@@ -221,5 +229,46 @@ func TestGet(t *testing.T) {
 
 	if proxyTags.authChallenger.(*mockChallenger).count != 6 {
 		t.Fatalf("Expected 6 auth challenge calls, got %#v", proxyTags.authChallenger)
+	}
+}
+
+func TestGetWritesLocalTagOnlyWhenItMoves(t *testing.T) {
+	ctx := context.Background()
+	first := v1.Descriptor{Digest: digest.FromString("first")}
+	proxyTags := testProxyTagService(nil, map[string]v1.Descriptor{"latest": first})
+	local := proxyTags.localTags.(*mockTagStore)
+
+	for range 3 {
+		if _, err := proxyTags.Get(ctx, "latest"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if local.tagCalls != 1 {
+		t.Fatalf("local tag writes = %d, want 1", local.tagCalls)
+	}
+
+	second := v1.Descriptor{Digest: digest.FromString("second")}
+	if err := proxyTags.remoteTags.Tag(ctx, "latest", second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proxyTags.Get(ctx, "latest"); err != nil {
+		t.Fatal(err)
+	}
+	if local.tagCalls != 2 || local.mapping["latest"].Digest != second.Digest {
+		t.Fatalf("local tag = %v after %d writes, want %v after 2", local.mapping["latest"].Digest, local.tagCalls, second.Digest)
+	}
+}
+
+func TestGetIgnoresLocalTagWriteError(t *testing.T) {
+	remoteDesc := v1.Descriptor{Digest: digest.FromString("manifest")}
+	proxyTags := testProxyTagService(nil, map[string]v1.Descriptor{"latest": remoteDesc})
+	proxyTags.localTags.(*mockTagStore).tagErr = errors.New("rate limited")
+
+	got, err := proxyTags.Get(context.Background(), "latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Digest != remoteDesc.Digest {
+		t.Fatalf("Get = %v, want %v", got.Digest, remoteDesc.Digest)
 	}
 }
