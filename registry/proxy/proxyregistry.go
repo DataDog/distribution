@@ -38,6 +38,7 @@ type proxyingRegistry struct {
 	authChallenger    authChallenger
 	basicAuth         auth.CredentialStore
 	transport         http.RoundTripper
+	fills             *fillRegistry
 }
 
 // NewRegistryPullThroughCache creates a registry acting as a pull through cache
@@ -90,6 +91,11 @@ func newRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 	cacheWriteTimeout := 5 * time.Minute
 	if config.CacheWriteTimeout != nil && *config.CacheWriteTimeout > 0 {
 		cacheWriteTimeout = *config.CacheWriteTimeout
+	}
+
+	fills, err := newFillRegistry(config.SharedFetch)
+	if err != nil {
+		return nil, err
 	}
 
 	if ttl != nil {
@@ -162,6 +168,7 @@ func newRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 		authChallenger:    challenger,
 		basicAuth:         basicAuth,
 		transport:         tr,
+		fills:             fills,
 	}, nil
 }
 
@@ -222,6 +229,7 @@ func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named
 			rangePassthrough:  pr.rangePassthrough,
 			repositoryName:    name,
 			authChallenger:    pr.authChallenger,
+			fills:             pr.fills,
 		},
 		manifests: &proxyManifestStore{
 			repositoryName:  name,
